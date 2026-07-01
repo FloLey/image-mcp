@@ -256,7 +256,7 @@ def generate_image(
     # surface the title (the filename): the user references it later to look
     # the image up with image_info or to iterate on it via reference_images.
     return [
-        MCPImage(data=preview, format="jpeg"),
+        MCPImage(data=preview, format="png"),
         f"Image ready (model: {alias}, size: {size}). "
         f"Title: {name} — ALWAYS show this title to the user next to the image. "
         f"Give the user this link to view and download it: {base}/v/{name} "
