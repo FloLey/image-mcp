@@ -171,6 +171,7 @@ def generate_image(
     reference_images: list[str] | None = None,
     model: str | None = None,
     image_size: str = "1K",
+    transparent_background: bool = False,
 ) -> list:
     """Generate an image from a text prompt with Google's Gemini image models
     (nano banana). Returns an inline preview plus the URL of the full-size PNG;
@@ -196,6 +197,13 @@ def generate_image(
     21:9. To edit or iterate on previously generated images, pass their
     filenames or URLs as ``reference_images`` and describe the change in the
     prompt.
+
+    ``transparent_background``: set ``True`` only when the user asks for a
+    transparent background (a cutout, sticker, logo, or "no background" /
+    "fond transparent"). The model can't emit transparency directly, so the
+    subject is generated on a solid green screen which is then keyed out to
+    produce a real transparent PNG. Avoid it when the subject itself is meant
+    to be green (it would be keyed out too). Leave ``False`` otherwise.
     """
     root = storage.images_root()
     email = _caller_email()
@@ -222,14 +230,20 @@ def generate_image(
             )
         refs.append(data)
 
+    # For a transparent background the model paints a green screen we key out
+    # afterwards; the metadata still records the user's original prompt.
+    gen_prompt = generate.green_screen_prompt(prompt) if transparent_background else prompt
+
     try:
         image_data = generate.generate_image(
-            prompt,
+            gen_prompt,
             chosen_model_id,
             aspect_ratio=aspect_ratio,
             image_size=size,
             reference_images=refs or None,
         )
+        if transparent_background:
+            image_data = generate.key_out_green(image_data)
     except generate.GenerationError as exc:
         raise ToolError(str(exc)) from exc
 

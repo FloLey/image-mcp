@@ -133,6 +133,76 @@ def _ensure_png(data: bytes) -> bytes:
         ) from exc
 
 
+# Appended to the prompt when a transparent background is requested: the model
+# can't emit alpha, so we have it paint a uniform chroma-key green wall and then
+# key that green out ourselves (see ``key_out_green``).
+GREEN_SCREEN_PROMPT = (
+    " Place the subject on a solid, uniform chroma-key green background "
+    "(pure green, hex #00FF00), evenly and brightly lit with no shadows, "
+    "gradients, or vignetting. The subject itself must contain no green so it "
+    "can be cleanly separated from the background."
+)
+
+
+def green_screen_prompt(prompt: str) -> str:
+    """Augment ``prompt`` to request a flat green-screen background, so the
+    generated image can be turned transparent by ``key_out_green``."""
+    return prompt.rstrip() + GREEN_SCREEN_PROMPT
+
+
+def key_out_green(data: bytes) -> bytes:
+    """Chroma-key ("green wall"): turn the solid green background of a generated
+    image transparent and return an RGBA PNG.
+
+    The matte is soft — pixels ramp from opaque to transparent across a band of
+    "greenness" (how far the green channel rises above the stronger of red and
+    blue) so edges stay smooth rather than jagged. Green spill on the subject's
+    edges is suppressed by pulling the green channel down to the stronger of the
+    red/blue channels, which only affects green-dominant pixels."""
+    from io import BytesIO
+
+    from PIL import Image, ImageChops
+
+    # Greenness thresholds: at/below ``low`` a pixel stays fully opaque, at/above
+    # ``high`` it becomes fully transparent, linear in between for soft edges.
+    low, high = 40, 120
+
+    def _to_alpha(v: int) -> int:
+        if v <= low:
+            return 255
+        if v >= high:
+            return 0
+        return round(255 * (high - v) / (high - low))
+
+    try:
+        with Image.open(BytesIO(data)) as opened:
+            img = opened.convert("RGBA")
+        r, g, b, a = img.split()
+
+        # The stronger of the red/blue channels, per pixel.
+        max_rb = ImageChops.lighter(r, b)
+        # "Greenness" = how far green rises above that (clamped at 0 by subtract).
+        greenness = ImageChops.subtract(g, max_rb)
+
+        # Map greenness to a soft alpha matte, then never turn an already
+        # transparent pixel opaque again (darker == per-pixel min).
+        alpha = ImageChops.darker(a, greenness.point(_to_alpha))
+
+        # Spill suppression: clamp green down to the stronger of red/blue. A
+        # no-op wherever green isn't dominant, so only the screen and the green
+        # fringe on the subject's edges are affected.
+        g2 = ImageChops.darker(g, max_rb)
+
+        out = Image.merge("RGBA", (r, g2, b, alpha))
+        buf = BytesIO()
+        out.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001 - surface a clear error to the user
+        raise GenerationError(
+            f"The generated image could not be made transparent: {exc}"
+        ) from exc
+
+
 def make_preview(data: bytes, max_side: int = 512) -> bytes:
     """Downscale a PNG to a small PNG for inline display in the conversation,
     so the full-size file only travels via its URL."""
