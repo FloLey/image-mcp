@@ -133,38 +133,49 @@ def _ensure_png(data: bytes) -> bytes:
         ) from exc
 
 
-# Appended to the prompt when a transparent background is requested: the model
-# can't emit alpha, so we have it paint a uniform chroma-key green wall and then
-# key that green out ourselves (see ``key_out_green``).
-GREEN_SCREEN_PROMPT = (
-    " Place the subject on a solid, uniform chroma-key green background "
-    "(pure green, hex #00FF00), evenly and brightly lit with no shadows, "
-    "gradients, or vignetting. The subject itself must contain no green so it "
-    "can be cleanly separated from the background."
-)
+# Chroma-key colors we can paint and key back out. The model can't emit alpha,
+# so a transparent background is faked by generating the subject on a uniform
+# wall of one of these colors and keying it out afterwards (see
+# ``key_out_chroma``). Two options so a subject that is itself one colour can be
+# shot against the other: green by default, blue for green-heavy subjects.
+CHROMA_COLORS = ("green", "blue")
+_CHROMA_HEX = {"green": "#00FF00", "blue": "#0000FF"}
 
 
-def green_screen_prompt(prompt: str) -> str:
-    """Augment ``prompt`` to request a flat green-screen background, so the
-    generated image can be turned transparent by ``key_out_green``."""
-    return prompt.rstrip() + GREEN_SCREEN_PROMPT
+def chroma_prompt(prompt: str, color: str = "green") -> str:
+    """Augment ``prompt`` to request a flat ``color`` chroma-key background, so
+    the generated image can be turned transparent by ``key_out_chroma``."""
+    if color not in _CHROMA_HEX:
+        raise GenerationError(
+            f"Unsupported chroma color {color!r}; use one of {CHROMA_COLORS}."
+        )
+    return prompt.rstrip() + (
+        f" Place the subject on a solid, uniform chroma-key {color} background "
+        f"(pure {color}, hex {_CHROMA_HEX[color]}), evenly and brightly lit with "
+        f"no shadows, gradients, or vignetting. The subject itself must contain "
+        f"no {color} so it can be cleanly separated from the background."
+    )
 
 
-def key_out_green(data: bytes) -> bytes:
-    """Chroma-key ("green wall"): turn the solid green background of a generated
-    image transparent and return an RGBA PNG.
+def key_out_chroma(data: bytes, color: str = "green") -> bytes:
+    """Chroma-key ("green/blue wall"): turn the solid ``color`` background of a
+    generated image transparent and return an RGBA PNG.
 
     The matte is soft — pixels ramp from opaque to transparent across a band of
-    "greenness" (how far the green channel rises above the stronger of red and
-    blue) so edges stay smooth rather than jagged. Green spill on the subject's
-    edges is suppressed by pulling the green channel down to the stronger of the
-    red/blue channels, which only affects green-dominant pixels."""
+    "screen-ness" (how far the key channel rises above the stronger of the other
+    two channels) so edges stay smooth rather than jagged. Colour spill on the
+    subject's edges is suppressed by pulling the key channel down to the stronger
+    of the other two, which only affects pixels the key colour dominates."""
+    if color not in _CHROMA_HEX:
+        raise GenerationError(
+            f"Unsupported chroma color {color!r}; use one of {CHROMA_COLORS}."
+        )
     from io import BytesIO
 
     from PIL import Image, ImageChops
 
-    # Greenness thresholds: at/below ``low`` a pixel stays fully opaque, at/above
-    # ``high`` it becomes fully transparent, linear in between for soft edges.
+    # Screen-ness thresholds: at/below ``low`` a pixel stays fully opaque,
+    # at/above ``high`` it becomes fully transparent, linear in between.
     low, high = 40, 120
 
     def _to_alpha(v: int) -> int:
@@ -178,22 +189,29 @@ def key_out_green(data: bytes) -> bytes:
         with Image.open(BytesIO(data)) as opened:
             img = opened.convert("RGBA")
         r, g, b, a = img.split()
+        # ``key`` is the channel of the screen colour; ``others`` the other two.
+        key = {"green": g, "blue": b}[color]
+        others = {"green": (r, b), "blue": (r, g)}[color]
 
-        # The stronger of the red/blue channels, per pixel.
-        max_rb = ImageChops.lighter(r, b)
-        # "Greenness" = how far green rises above that (clamped at 0 by subtract).
-        greenness = ImageChops.subtract(g, max_rb)
+        # The stronger of the two non-key channels, per pixel.
+        max_other = ImageChops.lighter(*others)
+        # How far the key channel rises above it (clamped at 0 by subtract).
+        screenness = ImageChops.subtract(key, max_other)
 
-        # Map greenness to a soft alpha matte, then never turn an already
+        # Map screen-ness to a soft alpha matte, then never turn an already
         # transparent pixel opaque again (darker == per-pixel min).
-        alpha = ImageChops.darker(a, greenness.point(_to_alpha))
+        alpha = ImageChops.darker(a, screenness.point(_to_alpha))
 
-        # Spill suppression: clamp green down to the stronger of red/blue. A
-        # no-op wherever green isn't dominant, so only the screen and the green
-        # fringe on the subject's edges are affected.
-        g2 = ImageChops.darker(g, max_rb)
+        # Spill suppression: clamp the key channel down to the stronger of the
+        # other two. A no-op wherever the key colour isn't dominant, so only the
+        # screen and its fringe on the subject's edges are affected.
+        keyed = ImageChops.darker(key, max_other)
+        bands = {
+            "green": (r, keyed, b, alpha),
+            "blue": (r, g, keyed, alpha),
+        }[color]
 
-        out = Image.merge("RGBA", (r, g2, b, alpha))
+        out = Image.merge("RGBA", bands)
         buf = BytesIO()
         out.save(buf, format="PNG")
         return buf.getvalue()

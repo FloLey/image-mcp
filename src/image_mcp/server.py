@@ -172,6 +172,7 @@ def generate_image(
     model: str | None = None,
     image_size: str = "1K",
     transparent_background: bool = False,
+    transparent_key_color: str = "green",
 ) -> list:
     """Generate an image from a text prompt with Google's Gemini image models
     (nano banana). Returns an inline preview plus the URL of the full-size PNG;
@@ -201,9 +202,14 @@ def generate_image(
     ``transparent_background``: set ``True`` only when the user asks for a
     transparent background (a cutout, sticker, logo, or "no background" /
     "fond transparent"). The model can't emit transparency directly, so the
-    subject is generated on a solid green screen which is then keyed out to
-    produce a real transparent PNG. Avoid it when the subject itself is meant
-    to be green (it would be keyed out too). Leave ``False`` otherwise.
+    subject is generated on a solid chroma-key screen which is then keyed out to
+    produce a real transparent PNG. Leave ``False`` otherwise.
+
+    ``transparent_key_color`` picks that screen colour (only relevant when
+    ``transparent_background`` is ``True``): ``"green"`` (default) or ``"blue"``.
+    The subject must not contain the key colour or it gets keyed out too — so if
+    the subject is largely green (foliage, grass, a green product), pass
+    ``"blue"``; if it is largely blue (sky, ocean, denim), keep ``"green"``.
     """
     root = storage.images_root()
     email = _caller_email()
@@ -230,9 +236,18 @@ def generate_image(
             )
         refs.append(data)
 
-    # For a transparent background the model paints a green screen we key out
-    # afterwards; the metadata still records the user's original prompt.
-    gen_prompt = generate.green_screen_prompt(prompt) if transparent_background else prompt
+    # For a transparent background the model paints a chroma-key screen we key
+    # out afterwards; the metadata still records the user's original prompt.
+    if transparent_background and transparent_key_color not in generate.CHROMA_COLORS:
+        raise ToolError(
+            f"transparent_key_color must be one of {generate.CHROMA_COLORS}, "
+            f"got {transparent_key_color!r}."
+        )
+    gen_prompt = (
+        generate.chroma_prompt(prompt, transparent_key_color)
+        if transparent_background
+        else prompt
+    )
 
     try:
         image_data = generate.generate_image(
@@ -243,7 +258,7 @@ def generate_image(
             reference_images=refs or None,
         )
         if transparent_background:
-            image_data = generate.key_out_green(image_data)
+            image_data = generate.key_out_chroma(image_data, transparent_key_color)
     except generate.GenerationError as exc:
         raise ToolError(str(exc)) from exc
 
