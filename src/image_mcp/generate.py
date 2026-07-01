@@ -78,7 +78,7 @@ def generate_image(
 
     for part in response.parts or []:
         if part.inline_data and part.inline_data.data:
-            return part.inline_data.data
+            return _ensure_png(part.inline_data.data)
 
     # No image came back: surface why, when the API tells us (a safety/policy
     # block on the prompt or the generated image is the common case).
@@ -107,6 +107,25 @@ def _no_image_reason(response) -> str:
                 "usually a safety/policy block. Try rephrasing or removing sensitive content."
             )
     return "The model returned no image. Try rephrasing the prompt."
+
+
+def _ensure_png(data: bytes) -> bytes:
+    """Guarantee the image bytes are PNG-encoded before they are stored and
+    served. The image model can hand back JPEG, which has no alpha channel and
+    is what a browser then saves when downloading the "PNG" — so re-encode
+    anything that is not already PNG, preserving an alpha channel when the
+    source has one. Bytes that are already PNG are returned untouched (no
+    re-encode, no transparency loss)."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    img = Image.open(BytesIO(data))
+    if (img.format or "").upper() == "PNG":
+        return data
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def make_preview(data: bytes, max_side: int = 512) -> bytes:
