@@ -120,12 +120,17 @@ def _ensure_png(data: bytes) -> bytes:
 
     from PIL import Image
 
-    img = Image.open(BytesIO(data))
-    if (img.format or "").upper() == "PNG":
-        return data
-    buf = BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+    try:
+        with Image.open(BytesIO(data)) as img:
+            if (img.format or "").upper() == "PNG":
+                return data
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001 - surface a clear error to the user
+        raise GenerationError(
+            f"The generated image could not be processed: {exc}"
+        ) from exc
 
 
 def make_preview(data: bytes, max_side: int = 512) -> bytes:
