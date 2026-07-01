@@ -110,14 +110,14 @@ def _no_image_reason(response) -> str:
 
 
 def make_preview(data: bytes, max_side: int = 512) -> bytes:
-    """Downscale a PNG to a small JPEG for inline display in the conversation,
+    """Downscale a PNG to a small PNG for inline display in the conversation,
     so the full-size file only travels via its URL."""
     from io import BytesIO
 
     from PIL import Image
 
-    img = Image.open(BytesIO(data)).convert("RGB")
+    img = Image.open(BytesIO(data))
     img.thumbnail((max_side, max_side))
     buf = BytesIO()
-    img.save(buf, format="JPEG", quality=80)
+    img.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
