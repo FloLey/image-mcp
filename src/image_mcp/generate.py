@@ -78,7 +78,7 @@ def generate_image(
 
     for part in response.parts or []:
         if part.inline_data and part.inline_data.data:
-            return part.inline_data.data
+            return _ensure_png(part.inline_data.data)
 
     # No image came back: surface why, when the API tells us (a safety/policy
     # block on the prompt or the generated image is the common case).
@@ -107,6 +107,118 @@ def _no_image_reason(response) -> str:
                 "usually a safety/policy block. Try rephrasing or removing sensitive content."
             )
     return "The model returned no image. Try rephrasing the prompt."
+
+
+def _ensure_png(data: bytes) -> bytes:
+    """Guarantee the image bytes are PNG-encoded before they are stored and
+    served. The image model can hand back JPEG, which has no alpha channel and
+    is what a browser then saves when downloading the "PNG" — so re-encode
+    anything that is not already PNG, preserving an alpha channel when the
+    source has one. Bytes that are already PNG are returned untouched (no
+    re-encode, no transparency loss)."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as img:
+            if (img.format or "").upper() == "PNG":
+                return data
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001 - surface a clear error to the user
+        raise GenerationError(
+            f"The generated image could not be processed: {exc}"
+        ) from exc
+
+
+# Chroma-key colors we can paint and key back out. The model can't emit alpha,
+# so a transparent background is faked by generating the subject on a uniform
+# wall of one of these colors and keying it out afterwards (see
+# ``key_out_chroma``). Two options so a subject that is itself one colour can be
+# shot against the other: green by default, blue for green-heavy subjects.
+CHROMA_COLORS = ("green", "blue")
+_CHROMA_HEX = {"green": "#00FF00", "blue": "#0000FF"}
+
+
+def chroma_prompt(prompt: str, color: str = "green") -> str:
+    """Augment ``prompt`` to request a flat ``color`` chroma-key background, so
+    the generated image can be turned transparent by ``key_out_chroma``."""
+    if color not in _CHROMA_HEX:
+        raise GenerationError(
+            f"Unsupported chroma color {color!r}; use one of {CHROMA_COLORS}."
+        )
+    return prompt.rstrip() + (
+        f" Place the subject on a solid, uniform chroma-key {color} background "
+        f"(pure {color}, hex {_CHROMA_HEX[color]}), evenly and brightly lit with "
+        f"no shadows, gradients, or vignetting. The subject itself must contain "
+        f"no {color} so it can be cleanly separated from the background."
+    )
+
+
+def key_out_chroma(data: bytes, color: str = "green") -> bytes:
+    """Chroma-key ("green/blue wall"): turn the solid ``color`` background of a
+    generated image transparent and return an RGBA PNG.
+
+    The matte is soft — pixels ramp from opaque to transparent across a band of
+    "screen-ness" (how far the key channel rises above the stronger of the other
+    two channels) so edges stay smooth rather than jagged. Colour spill on the
+    subject's edges is suppressed by pulling the key channel down to the stronger
+    of the other two, which only affects pixels the key colour dominates."""
+    if color not in _CHROMA_HEX:
+        raise GenerationError(
+            f"Unsupported chroma color {color!r}; use one of {CHROMA_COLORS}."
+        )
+    from io import BytesIO
+
+    from PIL import Image, ImageChops
+
+    # Screen-ness thresholds: at/below ``low`` a pixel stays fully opaque,
+    # at/above ``high`` it becomes fully transparent, linear in between.
+    low, high = 40, 120
+
+    def _to_alpha(v: int) -> int:
+        if v <= low:
+            return 255
+        if v >= high:
+            return 0
+        return round(255 * (high - v) / (high - low))
+
+    try:
+        with Image.open(BytesIO(data)) as opened:
+            img = opened.convert("RGBA")
+        r, g, b, a = img.split()
+        # ``key`` is the channel of the screen colour; ``others`` the other two.
+        key = {"green": g, "blue": b}[color]
+        others = {"green": (r, b), "blue": (r, g)}[color]
+
+        # The stronger of the two non-key channels, per pixel.
+        max_other = ImageChops.lighter(*others)
+        # How far the key channel rises above it (clamped at 0 by subtract).
+        screenness = ImageChops.subtract(key, max_other)
+
+        # Map screen-ness to a soft alpha matte, then never turn an already
+        # transparent pixel opaque again (darker == per-pixel min).
+        alpha = ImageChops.darker(a, screenness.point(_to_alpha))
+
+        # Spill suppression: clamp the key channel down to the stronger of the
+        # other two. A no-op wherever the key colour isn't dominant, so only the
+        # screen and its fringe on the subject's edges are affected.
+        keyed = ImageChops.darker(key, max_other)
+        bands = {
+            "green": (r, keyed, b, alpha),
+            "blue": (r, g, keyed, alpha),
+        }[color]
+
+        out = Image.merge("RGBA", bands)
+        buf = BytesIO()
+        out.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001 - surface a clear error to the user
+        raise GenerationError(
+            f"The generated image could not be made transparent: {exc}"
+        ) from exc
 
 
 def make_preview(data: bytes, max_side: int = 512) -> bytes:
