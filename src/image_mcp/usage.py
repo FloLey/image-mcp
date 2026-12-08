@@ -9,65 +9,73 @@ and unit-testable without fastmcp.
 from __future__ import annotations
 
 from image_mcp.generate import ALLOWED_ASPECT_RATIOS
-from image_mcp.models import ALLOWED_SIZES, DEFAULT_ALIAS, DEFAULT_SIZE, MODELS, cost_for, model_id
+from image_mcp.models import (
+    ALLOWED_SIZES,
+    DEFAULT_SIZE,
+    DEFAULT_THINKING,
+    LABEL,
+    THINKING_LEVELS,
+    UPSCALE_SIZES,
+    cost_for,
+    model_id,
+)
 
 
 def build_help(public_url: str) -> str:
     base = public_url.rstrip("/")
-    model_lines = "\n".join(
-        f"  - \"{alias}\" ({model_id(alias)}): {spec['label']}. Price per image: "
-        + ", ".join(f"{size} ${cost_for(alias, size):.3f}" for size in ALLOWED_SIZES)
-        for alias, spec in MODELS.items()
-    )
+    prices = ", ".join(f"{size} ${cost_for(size):.3f}" for size in ALLOWED_SIZES)
     ratios = ", ".join(sorted(ALLOWED_ASPECT_RATIOS))
     sizes = ", ".join(ALLOWED_SIZES)
-    return f"""Image Studio: generates images with Google's Gemini image models (nano banana).
+    levels = ", ".join(THINKING_LEVELS)
+    return f"""Image Studio: generates images with Google's {LABEL} ({model_id()}).
+It is the only model; there is nothing to choose.
 
 TOOLS:
-- generate_image(prompt, aspect_ratio?, reference_images?, model?, image_size?)
+- generate_image(prompt, aspect_ratio?, reference_images?, image_size?,
+  transparent_background?, thinking_level?)
+- upscale_image(image, image_size?): a bigger version ({", ".join(UPSCALE_SIZES)}) of an
+  image you already have. 8K needs a source of 2K or more.
 - image_info(image): look up everything recorded about an image you already
   have (prompt, model, size, aspect ratio, price, creation time, links) from
   its title (filename) or URL.
 
+PRICE PER IMAGE (generation or upscale, by output size): {prices}.
+
 PARAMETERS
 - prompt (required): what to draw, in any language. Be concrete: subject,
   style, lighting, mood. For text inside the image, quote the exact words.
-- model (optional): which engine to use.
-{model_lines}
-  Accepts the alias, the full model id, or the doc-page name
-  (gemini-3.1-flash-image / gemini-3-pro-image). In almost every call, leave
-  it UNSET so the user's dashboard default applies ({base}/ui, falling back
-  to "{DEFAULT_ALIAS}"). ONLY pass a value when the user literally named a
-  model or quality tier in their own message. Never infer it from the
-  prompt's content and never pick or offer a model on your own initiative.
 - image_size (optional, default "{DEFAULT_SIZE}"): output resolution, one of {sizes}.
-  Larger sizes cost more (see prices above); stay on {DEFAULT_SIZE} unless a large or
+  Larger sizes cost more; stay on {DEFAULT_SIZE} unless a large or
   print-quality result is wanted.
 - aspect_ratio (optional, default "1:1"): one of {ratios}.
-- reference_images (optional): filenames or URLs returned by previous
-  generate_image calls, to edit or iterate on them ("same scene but at
-  night", "combine these two characters"). Up to a few images.
+- reference_images (optional): titles or URLs returned by previous calls,
+  to edit or iterate on them ("same scene but at night", "combine these two
+  characters"). Up to 14 images.
+- transparent_background (optional, default false): true only when the user
+  wants a transparent background (sticker, logo, icon, cutout). The model
+  outputs a real RGBA PNG with an alpha channel.
+- thinking_level (optional, default "{DEFAULT_THINKING}"): one of {levels}. Lower is
+  faster; only lower it when the user asks for speed.
 
 RESULT
 Each call returns a small inline preview, the image's title (its filename,
 <uuid>.png) and the link of the share page ({base}/v/<uuid>.png): the
 full-size image with a download button, works on mobile. Always show the
 user both the title and that link: some clients do not render the inline
-preview. The title can be passed back as a reference_images entry, or to
-image_info to retrieve the image's full details later.
+preview. The title can be passed back as a reference_images entry, to
+upscale_image, or to image_info to retrieve the image's full details later.
 Do not try to fetch or embed the image yourself (e.g. in an artifact); just
 give the link.
 
 DASHBOARD
 {base}/ui (Google login, invitation-only): per-user galleries and estimated
-costs, and a "My default model" picker for the model used when a request
-does not specify one.
+costs.
 
 EXAMPLES
 - generate_image(prompt="watercolor fox in a misty forest")
-- generate_image(prompt="birthday card that says 'Bravo Marie!'")  # text in the
-    image is NOT a reason to pass model; the default handles it. Only set model
-    if the user named one ("use pro").
+- generate_image(prompt="birthday card that says 'Bravo Marie!'")
 - generate_image(prompt="same scene at sunset", reference_images=["<uuid>.png"])
 - generate_image(prompt="mountain panorama", aspect_ratio="21:9", image_size="2K")
+- generate_image(prompt="cute cartoon cat sticker", transparent_background=true)
+- upscale_image(image="<uuid>.png", image_size="4K")
 """

@@ -2,90 +2,60 @@ import pytest
 
 from image_mcp.models import (
     ALLOWED_SIZES,
-    DEFAULT_ALIAS,
     DEFAULT_SIZE,
-    MODELS,
-    choose_alias,
+    DEFAULT_THINKING,
+    UPSCALE_SIZES,
     cost_for,
     model_id,
-    resolve_alias,
     resolve_size,
+    resolve_thinking,
 )
 
 
-def test_choose_alias_explicit_request_wins():
-    assert choose_alias(requested="flash", pref="pro") == "flash"
-    assert choose_alias(requested="pro", pref="flash") == "pro"
+def test_model_id_default_and_env_override(monkeypatch):
+    monkeypatch.delenv("IMG_MODEL", raising=False)
+    assert model_id() == "gemini-nano-banana-3"
+    monkeypatch.setenv("IMG_MODEL", "gemini-nano-banana-4")
+    assert model_id() == "gemini-nano-banana-4"
 
 
-def test_choose_alias_falls_back_to_pref_then_default():
-    assert choose_alias(requested=None, pref="pro") == "pro"
-    assert choose_alias(requested=None, pref=None) == DEFAULT_ALIAS
-
-
-def test_registry_shape():
-    assert DEFAULT_ALIAS in MODELS
-    assert set(MODELS) == {"flash", "pro"}
-
-
-def test_resolve_alias_accepts_aliases_ids_and_doc_names():
-    assert resolve_alias("flash") == "flash"
-    assert resolve_alias("pro") == "pro"
-    assert resolve_alias("gemini-3.1-flash-image-preview") == "flash"
-    assert resolve_alias("gemini-3-pro-image-preview") == "pro"
-    # The doc-page names (without the -preview suffix) work too.
-    assert resolve_alias("gemini-3.1-flash-image") == "flash"
-    assert resolve_alias("gemini-3-pro-image") == "pro"
-    assert resolve_alias("  PRO  ") == "pro"
-
-
-def test_resolve_alias_none_means_no_preference():
-    assert resolve_alias(None) is None
-    assert resolve_alias("") is None
-    assert resolve_alias("   ") is None
-
-
-def test_resolve_alias_rejects_unknown():
-    with pytest.raises(ValueError, match="Unknown model"):
-        resolve_alias("dall-e-3")
-
-
-def test_model_id_env_override(monkeypatch):
-    monkeypatch.delenv("IMG_MODEL_FLASH", raising=False)
-    assert model_id("flash") == "gemini-3.1-flash-image-preview"
-    monkeypatch.setenv("IMG_MODEL_FLASH", "gemini-4-flash-image")
-    assert model_id("flash") == "gemini-4-flash-image"
-    assert resolve_alias("gemini-4-flash-image") == "flash"
-
-
-def test_cost_grid_defaults():
-    assert cost_for("flash") == 0.067  # default size is 1K
-    assert cost_for("flash", "2K") == 0.101
-    assert cost_for("flash", "4K") == 0.151
-    assert cost_for("pro", "1K") == 0.134
-    assert cost_for("pro", "2K") == 0.134
-    assert cost_for("pro", "4K") == 0.24
-    # Every alias prices every allowed size.
-    for alias in MODELS:
-        for size in ALLOWED_SIZES:
-            assert cost_for(alias, size) > 0
+def test_cost_grid_defaults(monkeypatch):
+    for size in ALLOWED_SIZES:
+        monkeypatch.delenv(f"IMG_COST_{size}", raising=False)
+    assert cost_for() == 0.0336  # default size is 1K
+    assert cost_for("2K") == 0.0504
+    assert cost_for("4K") == 0.113
+    assert cost_for("8K") == 0.3402
 
 
 def test_cost_env_override(monkeypatch):
-    monkeypatch.setenv("IMG_COST_PRO_4K", "0.3")
-    assert cost_for("pro", "4K") == 0.3
-    assert cost_for("pro", "1K") == 0.134  # other sizes untouched
-    monkeypatch.setenv("IMG_COST_PRO_4K", "not-a-number")
-    assert cost_for("pro", "4K") == 0.24
+    monkeypatch.setenv("IMG_COST_8K", "0.5")
+    assert cost_for("8K") == 0.5
+    assert cost_for("1K") == 0.0336  # other sizes untouched
+    monkeypatch.setenv("IMG_COST_8K", "not-a-number")
+    assert cost_for("8K") == 0.3402
 
 
 def test_resolve_size():
     assert resolve_size(None) == DEFAULT_SIZE
     assert resolve_size("") == DEFAULT_SIZE
-    assert resolve_size("1K") == "1K"
     assert resolve_size("2k") == "2K"
-    assert resolve_size(" 4K ") == "4K"
+    assert resolve_size(" 8K ") == "8K"
     with pytest.raises(ValueError, match="Unknown image_size"):
-        resolve_size("8K")
+        resolve_size("16K")
     with pytest.raises(ValueError, match="Unknown image_size"):
         resolve_size("1024")
+
+
+def test_resolve_size_for_upscale():
+    assert resolve_size(None, UPSCALE_SIZES) == "4K"
+    assert resolve_size("8k", UPSCALE_SIZES) == "8K"
+    with pytest.raises(ValueError):
+        resolve_size("2K", UPSCALE_SIZES)
+
+
+def test_resolve_thinking():
+    assert resolve_thinking(None) == DEFAULT_THINKING
+    assert resolve_thinking(" MINIMAL ") == "minimal"
+    with pytest.raises(ValueError, match="thinking_level"):
+        resolve_thinking("xhigh")

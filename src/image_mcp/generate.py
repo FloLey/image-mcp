@@ -1,17 +1,19 @@
-"""Image generation via the Gemini API ("nano banana").
+"""Image generation via the Gemini API (Nano Banana 3).
 
-Mirrors the repo's ``.claude/scripts/generate_image.py`` (same model, same
-config), with two additions for the MCP tool: a validated aspect ratio, and
-optional reference images so a friend can iterate on a previous generation.
+Text prompt (plus optional reference images) -> PNG, with native alpha
+transparency on request, and a separate upscale task to 4K/8K.
 """
 
 from __future__ import annotations
 
 import os
 
-# Aspect ratios the Gemini image models accept.
+# Aspect ratios Nano Banana 3 accepts.
 ALLOWED_ASPECT_RATIOS = frozenset(
-    {"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"}
+    {
+        "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9",
+        "1:4", "4:1", "1:8", "8:1",
+    }
 )
 
 
@@ -26,44 +28,17 @@ def _client():
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not api_key:
         raise GenerationError("GEMINI_API_KEY is not configured on the server.")
-    return genai.Client(api_key=api_key)
+    # Native transparency and the upscale task are v1beta-only.
+    return genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 
 
-def generate_image(
-    prompt: str,
-    model_id: str,
-    aspect_ratio: str = "1:1",
-    image_size: str = "1K",
-    reference_images: list[bytes] | None = None,
-) -> bytes:
-    """Generate one PNG from ``prompt`` (plus optional reference images) with
-    ``model_id`` at ``image_size`` and return its raw bytes. Raises
-    ``GenerationError`` on bad input or when the model returns no image."""
+def _call(model_id: str, parts: list, config) -> bytes:
+    """Run one non-streaming generate_content call and return the image bytes
+    as PNG. Non-streaming: the tool blocks for the full image anyway, and a
+    single response avoids any chance of the image being split across chunks."""
     from google.genai import types
 
-    if not prompt.strip():
-        raise GenerationError("Empty prompt.")
-    if aspect_ratio not in ALLOWED_ASPECT_RATIOS:
-        raise GenerationError(
-            f"Invalid aspect_ratio {aspect_ratio!r}. "
-            f"Use one of: {', '.join(sorted(ALLOWED_ASPECT_RATIOS))}."
-        )
-
-    parts = [
-        types.Part.from_bytes(data=data, mime_type="image/png")
-        for data in (reference_images or [])
-    ]
-    parts.append(types.Part.from_text(text=prompt))
-
-    config = types.GenerateContentConfig(
-        thinking_config=types.ThinkingConfig(thinking_level="HIGH"),
-        image_config=types.ImageConfig(image_size=image_size, aspect_ratio=aspect_ratio),
-        response_modalities=["IMAGE"],
-    )
-
     client = _client()
-    # Non-streaming: the tool blocks for the full image anyway, and a single
-    # response avoids any chance of the image being split across chunks.
     try:
         response = client.models.generate_content(
             model=model_id,
@@ -83,6 +58,62 @@ def generate_image(
     # No image came back: surface why, when the API tells us (a safety/policy
     # block on the prompt or the generated image is the common case).
     raise GenerationError(_no_image_reason(response))
+
+
+def generate_image(
+    prompt: str,
+    model_id: str,
+    aspect_ratio: str = "1:1",
+    image_size: str = "1K",
+    reference_images: list[bytes] | None = None,
+    transparent_background: bool = False,
+    thinking_level: str = "high",
+) -> bytes:
+    """Generate one PNG from ``prompt`` (plus optional reference images) and
+    return its raw bytes. ``transparent_background`` asks the model for a real
+    RGBA PNG with an alpha channel. Raises ``GenerationError`` on bad input or
+    when the model returns no image."""
+    from google.genai import types
+
+    if not prompt.strip():
+        raise GenerationError("Empty prompt.")
+    if aspect_ratio not in ALLOWED_ASPECT_RATIOS:
+        raise GenerationError(
+            f"Invalid aspect_ratio {aspect_ratio!r}. "
+            f"Use one of: {', '.join(sorted(ALLOWED_ASPECT_RATIOS))}."
+        )
+
+    parts = [
+        types.Part.from_bytes(data=data, mime_type="image/png")
+        for data in (reference_images or [])
+    ]
+    parts.append(types.Part.from_text(text=prompt))
+
+    image_config = types.ImageConfig(image_size=image_size, aspect_ratio=aspect_ratio)
+    if transparent_background:
+        image_config.background = types.Background.TRANSPARENT
+    config = types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level.upper()),
+        image_config=image_config,
+        response_modalities=["IMAGE"],
+    )
+    return _call(model_id, parts, config)
+
+
+def upscale_image(source: bytes, model_id: str, image_size: str = "4K") -> bytes:
+    """Upscale an existing PNG to ``image_size`` (4K or 8K) with the model's
+    upscale task. Image-only input, no aspect ratio (both are API rules); 8K
+    needs a source of at least 2K-tier resolution."""
+    from google.genai import types
+
+    parts = [types.Part.from_bytes(data=source, mime_type="image/png")]
+    config = types.GenerateContentConfig(
+        image_config=types.ImageConfig(
+            image_size=image_size, task=types.ImageTask.UPSCALE
+        ),
+        response_modalities=["IMAGE"],
+    )
+    return _call(model_id, parts, config)
 
 
 def _no_image_reason(response) -> str:
@@ -130,94 +161,6 @@ def _ensure_png(data: bytes) -> bytes:
     except Exception as exc:  # noqa: BLE001 - surface a clear error to the user
         raise GenerationError(
             f"The generated image could not be processed: {exc}"
-        ) from exc
-
-
-# Chroma-key colors we can paint and key back out. The model can't emit alpha,
-# so a transparent background is faked by generating the subject on a uniform
-# wall of one of these colors and keying it out afterwards (see
-# ``key_out_chroma``). Two options so a subject that is itself one colour can be
-# shot against the other: green by default, blue for green-heavy subjects.
-CHROMA_COLORS = ("green", "blue")
-_CHROMA_HEX = {"green": "#00FF00", "blue": "#0000FF"}
-
-
-def chroma_prompt(prompt: str, color: str = "green") -> str:
-    """Augment ``prompt`` to request a flat ``color`` chroma-key background, so
-    the generated image can be turned transparent by ``key_out_chroma``."""
-    if color not in _CHROMA_HEX:
-        raise GenerationError(
-            f"Unsupported chroma color {color!r}; use one of {CHROMA_COLORS}."
-        )
-    return prompt.rstrip() + (
-        f" Place the subject on a solid, uniform chroma-key {color} background "
-        f"(pure {color}, hex {_CHROMA_HEX[color]}), evenly and brightly lit with "
-        f"no shadows, gradients, or vignetting. The subject itself must contain "
-        f"no {color} so it can be cleanly separated from the background."
-    )
-
-
-def key_out_chroma(data: bytes, color: str = "green") -> bytes:
-    """Chroma-key ("green/blue wall"): turn the solid ``color`` background of a
-    generated image transparent and return an RGBA PNG.
-
-    The matte is soft — pixels ramp from opaque to transparent across a band of
-    "screen-ness" (how far the key channel rises above the stronger of the other
-    two channels) so edges stay smooth rather than jagged. Colour spill on the
-    subject's edges is suppressed by pulling the key channel down to the stronger
-    of the other two, which only affects pixels the key colour dominates."""
-    if color not in _CHROMA_HEX:
-        raise GenerationError(
-            f"Unsupported chroma color {color!r}; use one of {CHROMA_COLORS}."
-        )
-    from io import BytesIO
-
-    from PIL import Image, ImageChops
-
-    # Screen-ness thresholds: at/below ``low`` a pixel stays fully opaque,
-    # at/above ``high`` it becomes fully transparent, linear in between.
-    low, high = 40, 120
-
-    def _to_alpha(v: int) -> int:
-        if v <= low:
-            return 255
-        if v >= high:
-            return 0
-        return round(255 * (high - v) / (high - low))
-
-    try:
-        with Image.open(BytesIO(data)) as opened:
-            img = opened.convert("RGBA")
-        r, g, b, a = img.split()
-        # ``key`` is the channel of the screen colour; ``others`` the other two.
-        key = {"green": g, "blue": b}[color]
-        others = {"green": (r, b), "blue": (r, g)}[color]
-
-        # The stronger of the two non-key channels, per pixel.
-        max_other = ImageChops.lighter(*others)
-        # How far the key channel rises above it (clamped at 0 by subtract).
-        screenness = ImageChops.subtract(key, max_other)
-
-        # Map screen-ness to a soft alpha matte, then never turn an already
-        # transparent pixel opaque again (darker == per-pixel min).
-        alpha = ImageChops.darker(a, screenness.point(_to_alpha))
-
-        # Spill suppression: clamp the key channel down to the stronger of the
-        # other two. A no-op wherever the key colour isn't dominant, so only the
-        # screen and its fringe on the subject's edges are affected.
-        keyed = ImageChops.darker(key, max_other)
-        bands = {
-            "green": (r, keyed, b, alpha),
-            "blue": (r, g, keyed, alpha),
-        }[color]
-
-        out = Image.merge("RGBA", bands)
-        buf = BytesIO()
-        out.save(buf, format="PNG")
-        return buf.getvalue()
-    except Exception as exc:  # noqa: BLE001 - surface a clear error to the user
-        raise GenerationError(
-            f"The generated image could not be made transparent: {exc}"
         ) from exc
 
 

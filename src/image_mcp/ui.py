@@ -9,8 +9,8 @@ per-user totals, model breakdowns, and recent activity.
 In local dev (IMG_AUTH_DISABLED=1) the login is bypassed.
 
 Same session mechanics as memory-wiki's console: a signed (stdlib HMAC),
-HttpOnly/Secure cookie scoped to /ui. The only write is the per-user default
-model preference, posted with a signed CSRF token.
+HttpOnly/Secure cookie scoped to /ui. The only write is deleting an image,
+posted with a signed CSRF token.
 
 > One-time Google change required: add ``{IMG_PUBLIC_URL}/ui/auth/callback``
 > as a second authorized redirect URI on the OAuth client (Google matches
@@ -32,7 +32,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
-from image_mcp import metadata, models, prefs, spend, storage
+from image_mcp import metadata, models, spend, storage
 from image_mcp.access import is_allowed_email
 
 SESSION_COOKIE = "img_ui_session"
@@ -429,13 +429,8 @@ def register_ui(
             for e in row_emails
         )
         scope_note = "" if admin else " (your generations only)"
-        prices = " · ".join(
-            f"{alias} "
-            + "/".join(
-                f"{size} ${models.cost_for(alias, size):.3f}"
-                for size in models.ALLOWED_SIZES
-            )
-            for alias in models.MODELS
+        prices = f"{models.LABEL} " + " / ".join(
+            f"{size} ${models.cost_for(size):.3f}" for size in models.ALLOWED_SIZES
         )
         summary = (
             f"<section class='card'><h2>Cost per user{html.escape(scope_note)}</h2>"
@@ -447,27 +442,6 @@ def register_ui(
             f"generated image: {html.escape(prices)}. Deleting an image does not "
             "lower it — the generation was already paid for.</p>"
             "</section>"
-        )
-
-        # Per-user default model picker (each user sets their own).
-        current = prefs.get_default_model(root, email) or models.DEFAULT_ALIAS
-        options = "".join(
-            f"<option value='{alias}'{' selected' if alias == current else ''}>"
-            f"{html.escape(spec['label'])} (${models.cost_for(alias):.3f}/image in 1K)</option>"
-            for alias, spec in models.MODELS.items()
-        )
-        prefs_card = (
-            "<section class='card'><h2>My default model</h2>"
-            "<p class='muted'>Used for every generation unless you tell Claude "
-            "otherwise. Pro gives higher quality (legible text, complex scenes) "
-            "but costs more; flash is fast and cheap. To use the other one for a "
-            "single image, just ask Claude (\"use pro\") — Claude won't switch on "
-            "its own.</p>"
-            "<form method='post' action='/ui/prefs' style='border:0;box-shadow:none;padding:0'>"
-            f"<input type='hidden' name='csrf' value='{csrf_token(email)}'>"
-            f"<div class='field'><select name='model'>{options}</select></div>"
-            "<button class='btn' type='submit'>Save</button>"
-            "</form></section>"
         )
 
         token = csrf_token(email)
@@ -484,7 +458,7 @@ def register_ui(
         if not per_user:
             galleries = "<div class='empty'>No images generated yet.</div>"
 
-        return _page("Dashboard", summary + prefs_card + galleries, email=email, admin=admin)
+        return _page("Dashboard", summary + galleries, email=email, admin=admin)
 
     # ---- admin usage page ----
     @mcp.custom_route("/ui/admin", methods=["GET"])
@@ -582,19 +556,4 @@ def register_ui(
         if not is_admin(email) and (owner is None or owner != email):
             return PlainTextResponse("Forbidden.", status_code=403)
         storage.delete_image(name, root)
-        return RedirectResponse("/ui", status_code=303)
-
-    @mcp.custom_route("/ui/prefs", methods=["POST"])
-    async def ui_prefs(request: Request) -> Response:
-        email = current_email(request)
-        if not email:
-            return PlainTextResponse("Unauthorized.", status_code=401)
-        form = await request.form()
-        csrf_val = form.get("csrf")
-        if not isinstance(csrf_val, str) or not csrf_ok(email, csrf_val):
-            return PlainTextResponse("Bad CSRF token.", status_code=403)
-        alias = form.get("model")
-        if not isinstance(alias, str) or alias not in models.MODELS:
-            return PlainTextResponse("Unknown model.", status_code=400)
-        prefs.set_default_model(storage.images_root(), email, alias)
         return RedirectResponse("/ui", status_code=303)

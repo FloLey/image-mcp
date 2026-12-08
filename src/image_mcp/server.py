@@ -1,7 +1,8 @@
 """Image generation MCP server ("nano banana" via the Gemini API).
 
-One tool for Claude: ``generate_image`` (text prompt -> PNG, optionally
-iterating on previous generations). The full-size file is stored under
+Tools for Claude: ``generate_image`` (text prompt -> PNG with Nano Banana 3,
+optionally iterating on previous generations), ``upscale_image`` (to 4K/8K)
+and ``image_info``. The full-size file is stored under
 ``IMG_ROOT`` and served back at an unguessable URL (``/i/{uuid}.png``); the
 tool also returns a small inline preview so the image shows up directly in
 the conversation.
@@ -37,7 +38,7 @@ from fastmcp.utilities.types import Image as MCPImage
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
-from image_mcp import generate, metadata, models, prefs, spend, storage, usage
+from image_mcp import generate, metadata, models, spend, storage, usage
 from image_mcp.access import is_allowed_email, parse_allowed_emails
 from image_mcp.ui import register_ui
 
@@ -162,107 +163,23 @@ def _public_url(name: str) -> str:
     return f"{base}/i/{name}"
 
 
-# output_schema=None: the tool returns content blocks (an inline image plus
-# text), which must not be serialized again as structured JSON output.
-@mcp.tool(output_schema=None)
-def generate_image(
-    prompt: str,
-    aspect_ratio: str = "1:1",
-    reference_images: list[str] | None = None,
-    model: str | None = None,
-    image_size: str = "1K",
-    transparent_background: bool = False,
-    transparent_key_color: str = "green",
-) -> list:
-    """Generate an image from a text prompt with Google's Gemini image models
-    (nano banana). Returns an inline preview plus the URL of the full-size PNG;
-    always give the user that URL.
-
-    ``model``: in almost every call you MUST leave this unset. Leaving it
-    unset applies the user's own dashboard default (flash unless they changed
-    it), which is the intended behaviour. ONLY pass a value when the user, in
-    their own latest message, literally named a model or quality tier (e.g.
-    "use pro", "en qualite max", "avec flash"). Then ``"flash"`` is Nano
-    Banana 2 (fast, cheap) and ``"pro"`` is Nano Banana Pro (pricier). Do NOT
-    infer a model from the prompt's content (text in the image, "high
-    quality", complex scene, etc.), do NOT pick pro because it is "better",
-    and do NOT offer to switch models unprompted. When in doubt, leave it
-    unset.
-
-    ``image_size`` is the output resolution: ``"1K"`` (default), ``"2K"``, or
-    ``"4K"``. Price per image rises with size (flash $0.067/$0.101/$0.151,
-    pro $0.134/$0.134/$0.24), so stay on 1K unless the user wants a large or
-    print-quality result.
-
-    ``aspect_ratio`` is one of 1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9,
-    21:9. To edit or iterate on previously generated images, pass their
-    filenames or URLs as ``reference_images`` and describe the change in the
-    prompt.
-
-    ``transparent_background``: set ``True`` only when the user asks for a
-    transparent background (a cutout, sticker, logo, or "no background" /
-    "fond transparent"). The model can't emit transparency directly, so the
-    subject is generated on a solid chroma-key screen which is then keyed out to
-    produce a real transparent PNG. Leave ``False`` otherwise.
-
-    ``transparent_key_color`` picks that screen colour (only relevant when
-    ``transparent_background`` is ``True``): ``"green"`` (default) or ``"blue"``.
-    The subject must not contain the key colour or it gets keyed out too — so if
-    the subject is largely green (foliage, grass, a green product), pass
-    ``"blue"``; if it is largely blue (sky, ocean, denim), keep ``"green"``.
-    """
-    root = storage.images_root()
-    email = _caller_email()
-
-    try:
-        requested = models.resolve_alias(model)
-        size = models.resolve_size(image_size)
-    except ValueError as exc:
-        raise ToolError(str(exc)) from exc
-    pref = prefs.get_default_model(root, email)
-    alias = models.choose_alias(requested, pref)
-    chosen_model_id = models.model_id(alias)
-
-    refs: list[bytes] = []
-    for ref_name in reference_images or []:
-        # Models often pass the full /i/{uuid}.png URL back; accept it by
-        # keeping only the last path segment.
-        name = ref_name.strip().rstrip("/").rsplit("/", 1)[-1]
-        data = storage.load_image(name, root)
-        if data is None:
-            raise ToolError(
-                f"Unknown reference image {ref_name!r}. Pass the exact filename "
-                "or URL returned by a previous generate_image call."
-            )
-        refs.append(data)
-
-    # For a transparent background the model paints a chroma-key screen we key
-    # out afterwards; the metadata still records the user's original prompt.
-    if transparent_background and transparent_key_color not in generate.CHROMA_COLORS:
+def _load_reference(ref_name: str, root) -> bytes:
+    """Load a previously generated image from its title or URL. Models often
+    pass the full /i/{uuid}.png URL back; keep only the last path segment."""
+    name = ref_name.strip().rstrip("/").rsplit("/", 1)[-1]
+    data = storage.load_image(name, root)
+    if data is None:
         raise ToolError(
-            f"transparent_key_color must be one of {generate.CHROMA_COLORS}, "
-            f"got {transparent_key_color!r}."
+            f"Unknown image {ref_name!r}. Pass the exact title (filename) "
+            "or URL returned by a previous generate_image call."
         )
-    gen_prompt = (
-        generate.chroma_prompt(prompt, transparent_key_color)
-        if transparent_background
-        else prompt
-    )
+    return data
 
-    try:
-        image_data = generate.generate_image(
-            gen_prompt,
-            chosen_model_id,
-            aspect_ratio=aspect_ratio,
-            image_size=size,
-            reference_images=refs or None,
-        )
-        if transparent_background:
-            image_data = generate.key_out_chroma(image_data, transparent_key_color)
-    except generate.GenerationError as exc:
-        raise ToolError(str(exc)) from exc
 
-    cost = models.cost_for(alias, size)
+def _store_and_reply(image_data: bytes, root, email: str, *, prompt: str,
+                     aspect_ratio: str, size: str, verb: str) -> list:
+    """Save the image, its metadata and its spend, and build the tool reply."""
+    cost = models.cost_for(size)
     name = storage.save_image(image_data, root)
     metadata.save_meta(
         root,
@@ -271,8 +188,8 @@ def generate_image(
         prompt=prompt,
         aspect_ratio=aspect_ratio,
         cost=cost,
-        model=chosen_model_id,
-        model_alias=alias,
+        model=models.model_id(),
+        model_alias=models.ALIAS,
         image_size=size,
     )
     # Record the spend in the cumulative ledger: this is what the dashboard
@@ -286,12 +203,107 @@ def generate_image(
     # the image up with image_info or to iterate on it via reference_images.
     return [
         MCPImage(data=preview, format="png"),
-        f"Image ready (model: {alias}, size: {size}). "
+        f"Image {verb} (model: {models.LABEL}, size: {size}). "
         f"Title: {name} — ALWAYS show this title to the user next to the image. "
         f"Give the user this link to view and download it: {base}/v/{name} "
         f"(the title doubles as a reference_images entry and as the argument "
         f"to image_info).",
     ]
+
+
+# output_schema=None: the tool returns content blocks (an inline image plus
+# text), which must not be serialized again as structured JSON output.
+@mcp.tool(output_schema=None)
+def generate_image(
+    prompt: str,
+    aspect_ratio: str = "1:1",
+    reference_images: list[str] | None = None,
+    image_size: str = "1K",
+    transparent_background: bool = False,
+    thinking_level: str = "high",
+) -> list:
+    """Generate an image from a text prompt with Google's Nano Banana 3
+    (gemini-nano-banana-3). Returns an inline preview plus the link of the
+    full-size PNG; always give the user that link.
+
+    ``image_size`` is the output resolution: ``"1K"`` (default), ``"2K"``,
+    ``"4K"`` or ``"8K"``. Price per image: $0.034 / $0.050 / $0.113 / $0.340.
+    Stay on 1K unless the user wants a large or print-quality result.
+
+    ``aspect_ratio`` is one of 1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9,
+    21:9, and the extreme banners 1:4, 4:1, 1:8, 8:1. To edit or iterate on
+    previously generated images, pass their titles or URLs as
+    ``reference_images`` (up to 14) and describe the change in the prompt.
+
+    ``transparent_background``: set ``True`` only when the user asks for a
+    transparent background (a cutout, sticker, logo, icon, or "no background"
+    / "fond transparent"). The model then outputs a real RGBA PNG with an
+    alpha channel. Leave ``False`` otherwise.
+
+    ``thinking_level``: how much the model reasons before drawing:
+    ``"minimal"`` (fastest), ``"medium"``, or ``"high"`` (default, best
+    prompt adherence). Only change it when the user asks for speed.
+    """
+    root = storage.images_root()
+    email = _caller_email()
+    try:
+        size = models.resolve_size(image_size)
+        thinking = models.resolve_thinking(thinking_level)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    refs = [_load_reference(r, root) for r in reference_images or []]
+    if len(refs) > 14:
+        raise ToolError("At most 14 reference images.")
+
+    try:
+        image_data = generate.generate_image(
+            prompt,
+            models.model_id(),
+            aspect_ratio=aspect_ratio,
+            image_size=size,
+            reference_images=refs or None,
+            transparent_background=transparent_background,
+            thinking_level=thinking,
+        )
+    except generate.GenerationError as exc:
+        raise ToolError(str(exc)) from exc
+
+    return _store_and_reply(
+        image_data, root, email, prompt=prompt, aspect_ratio=aspect_ratio,
+        size=size, verb="ready",
+    )
+
+
+@mcp.tool(output_schema=None)
+def upscale_image(image: str, image_size: str = "4K") -> list:
+    """Upscale a previously generated image to ``"4K"`` (default, $0.113) or
+    ``"8K"`` ($0.340), keeping its content and aspect ratio. Use it when the
+    user wants a bigger / print-quality version of an image they already have.
+    ``image`` is its title (filename) or URL. 8K needs a source generated at
+    2K or more; upscale a 1K image to 4K first. The result is a new image
+    with its own title.
+    """
+    root = storage.images_root()
+    email = _caller_email()
+    try:
+        size = models.resolve_size(image_size, models.UPSCALE_SIZES)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    source = _load_reference(image, root)
+    src_name = image.strip().rstrip("/").rsplit("/", 1)[-1]
+    src_meta = metadata.load_meta(root, src_name) or {}
+
+    try:
+        image_data = generate.upscale_image(source, models.model_id(), size)
+    except generate.GenerationError as exc:
+        raise ToolError(str(exc)) from exc
+
+    return _store_and_reply(
+        image_data, root, email,
+        prompt=f"Upscale of {src_name}: {src_meta.get('prompt') or ''}".rstrip(": "),
+        aspect_ratio=str(src_meta.get("aspect_ratio") or ""),
+        size=size, verb="upscaled",
+    )
 
 
 @mcp.tool(output_schema=None)

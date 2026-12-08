@@ -1,11 +1,11 @@
 [project]
 name = "image-mcp"
 version = "0.1.0"
-description = "MCP server for image generation with Gemini (nano banana), shared with friends via Google OAuth"
+description = "MCP server for image generation with Gemini Nano Banana 3, shared with friends via Google OAuth"
 requires-python = ">=3.11"
 dependencies = [
     "fastmcp>=2.0,<3",
-    "google-genai>=1.0",
+    "google-genai>=3.8",
     "pillow>=10",
 ]
 

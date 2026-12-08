@@ -13,31 +13,29 @@ TLS-terminating reverse proxy.
 
 ## What it does
 
-A single MCP tool:
+One model, Google's **Nano Banana 3** (`gemini-nano-banana-3`), and three MCP tools:
 
-- `generate_image(prompt, aspect_ratio?, reference_images?, model?, image_size?)`
+- `generate_image(prompt, aspect_ratio?, reference_images?, image_size?, transparent_background?, thinking_level?)`
   generates a PNG, stores it under the data volume with a random uuid name, and
-  returns a small inline preview plus the full-size URL
-  (`https://YOUR_DOMAIN/i/{uuid}.png`). Passing the filenames of previous
-  generations as `reference_images` lets you iterate ("same scene but at
-  night"); `model` picks flash or pro and `image_size` picks 1K/2K/4K.
+  returns a small inline preview plus the share link
+  (`https://YOUR_DOMAIN/v/{uuid}.png`). Passing the titles of previous
+  generations as `reference_images` (up to 14) lets you iterate ("same scene
+  but at night"). `transparent_background` asks the model for a real RGBA PNG
+  (native alpha, v1beta API). `thinking_level` is `minimal`, `medium` or
+  `high` (default). Aspect ratios include the extreme banners 1:4, 4:1, 1:8, 8:1.
+- `upscale_image(image, image_size?)` upscales an existing image to 4K or 8K
+  with the model's upscale task (8K needs a 2K-or-larger source).
+- `image_info(image)` and `help`.
 
-Two models and three output sizes, chosen per request by use case (Google list
-prices per generated image):
+Google list prices per output image (generation or upscale):
 
-| Alias | Model id | 1K | 2K | 4K | Use for |
-|---|---|---|---|---|---|
-| `flash` | `gemini-3.1-flash-image-preview` (Nano Banana 2) | $0.067 | $0.101 | $0.151 | drafts, iterations, simple scenes |
-| `pro` | `gemini-3-pro-image-preview` (Nano Banana Pro) | $0.134 | $0.134 | $0.24 | final renders, text in image, complex compositions |
+| 1K | 2K | 4K | 8K |
+|---|---|---|---|
+| $0.0336 | $0.0504 | $0.113 | $0.3402 |
 
-The `model` parameter accepts the alias, the full id, or the doc-page name
-(`gemini-3.1-flash-image` / `gemini-3-pro-image`). The tool contract tells the
-model to only pass it when the human **explicitly asked** for a specific model;
-otherwise the **per-user default** chosen in the `/ui` dashboard applies,
-falling back to `flash`. `image_size` is `1K` (default), `2K`, or `4K`. Ids and
-prices are env-overridable (`IMG_MODEL_FLASH`, `IMG_MODEL_PRO`,
-`IMG_COST_{FLASH|PRO}_{1K|2K|4K}`), so a model rename or price change needs no
-code change.
+The model id and prices are env-overridable (`IMG_MODEL`,
+`IMG_COST_{1K|2K|4K|8K}`), so a model rename or price change needs no code
+change.
 
 Public routes (not tools): `GET /health` for the container healthcheck, and
 `GET /i/{name}` serving the generated PNGs (the unguessable uuid4 filename is
@@ -52,9 +50,7 @@ timestamp, and the estimated cost. That feeds the dashboard.
 A browser-facing dashboard served by the same process at `https://YOUR_DOMAIN/ui`:
 
 - a **cost per user** table (image count + estimated cost, with a total);
-- a **gallery per user** (thumbnails, prompt, date, model, cost per image);
-- a **"My default model" picker**: each user chooses the model used when a
-  generation does not specify one (stored in `prefs.json` in the data volume).
+- a **gallery per user** (thumbnails, prompt, date, model, cost per image).
 
 Auth: a browser Google login using the **same** OAuth client as the MCP
 endpoint, restricted to the allow-listed emails, with a signed HttpOnly/Secure
@@ -79,7 +75,7 @@ login", `AllowedEmailsMiddleware` restricts tool calls to the emails in
 | `IMG_JWT_SIGNING_KEY` | recommended | stable random value so issued tokens survive restarts (`openssl rand -hex 32`) |
 | `IMG_ALLOWED_EMAILS` | yes (prod) | who may generate, e.g. `me@gmail.com,friend@gmail.com` |
 | `IMG_ADMIN_EMAILS` | no | who sees every user in the dashboard (others see only their own) |
-| `IMG_MODEL_FLASH` / `IMG_MODEL_PRO`, `IMG_COST_*` | no | override model ids / estimated prices |
+| `IMG_MODEL`, `IMG_COST_*` | no | override the model id / estimated prices |
 | `IMG_ROOT` | no | where images are stored (default `/srv/images`) |
 | `IMG_AUTH_DISABLED=1` | dev only | run open, no secrets needed |
 
@@ -121,10 +117,9 @@ image-mcp/
     access.py    # email allow-list logic (pure, unit-tested)
     storage.py   # uuid-named PNG storage under IMG_ROOT (pure, unit-tested)
     metadata.py  # per-generation sidecar JSON + per-user totals (pure, unit-tested)
-    models.py    # flash/pro registry: ids, prices, alias resolution (pure, unit-tested)
-    prefs.py     # per-user default model in prefs.json (pure, unit-tested)
-    generate.py  # the Gemini call + inline preview downscale
-    ui.py        # /ui dashboard: Google browser login + galleries + costs + prefs
+    models.py    # the model id, price grid, size/thinking validation (pure, unit-tested)
+    generate.py  # the Gemini calls (generate, upscale) + inline preview downscale
+    ui.py        # /ui dashboard: Google browser login + galleries + costs
   tests/
 ```
 
