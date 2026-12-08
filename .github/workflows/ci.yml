@@ -59,7 +59,9 @@ jobs:
           tags: ghcr.io/${{ env.OWNER_LC }}/image-mcp:latest
 
   deploy:
-    runs-on: ubuntu-latest
+    # Pinned: on Ubuntu 26 runners tailscale/github-action loses the OAuth key
+    # (sudo -E is ignored) and "Join Tailscale" fails.
+    runs-on: ubuntu-24.04
     needs: build-and-push
     if: github.ref == 'refs/heads/main'
     steps:
